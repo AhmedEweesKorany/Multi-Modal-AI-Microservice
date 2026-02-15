@@ -12,12 +12,12 @@ All models run locally — no external API calls or fees required.
 import io
 import os
 import logging
-import tempfile
 from contextlib import asynccontextmanager
 from typing import Optional
 
+import numpy as np
 import torch
-import torchaudio
+import whisper
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from PIL import Image
@@ -27,8 +27,6 @@ from transformers import (
     BlipProcessor,
     MarianMTModel,
     MarianTokenizer,
-    WhisperForConditionalGeneration,
-    WhisperProcessor,
 )
 
 # ---------------------------------------------------------------------------
@@ -45,8 +43,7 @@ logger = logging.getLogger("ai-microservice")
 # ---------------------------------------------------------------------------
 DEVICE: torch.device = torch.device("cpu")
 
-whisper_processor: Optional[WhisperProcessor] = None
-whisper_model: Optional[WhisperForConditionalGeneration] = None
+whisper_model: Optional[whisper.Whisper] = None
 
 blip_processor: Optional[BlipProcessor] = None
 blip_model: Optional[BlipForConditionalGeneration] = None
@@ -57,7 +54,7 @@ translation_cache: dict[str, dict] = {}
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-WHISPER_MODEL_ID = os.getenv("WHISPER_MODEL", "openai/whisper-small")
+WHISPER_MODEL_ID = os.getenv("WHISPER_MODEL", "base")  # tiny, base, small, medium, large
 BLIP_MODEL_ID = os.getenv("BLIP_MODEL", "Salesforce/blip-image-captioning-base")
 DEFAULT_SRC_LANG = os.getenv("DEFAULT_SRC_LANG", "en")
 DEFAULT_TGT_LANG = os.getenv("DEFAULT_TGT_LANG", "fr")
@@ -79,11 +76,9 @@ def _select_device() -> torch.device:
 
 
 def _load_whisper(device: torch.device) -> None:
-    global whisper_processor, whisper_model
+    global whisper_model
     logger.info("Loading Whisper model: %s …", WHISPER_MODEL_ID)
-    whisper_processor = WhisperProcessor.from_pretrained(WHISPER_MODEL_ID)
-    whisper_model = WhisperForConditionalGeneration.from_pretrained(WHISPER_MODEL_ID).to(device)
-    whisper_model.eval()
+    whisper_model = whisper.load_model(WHISPER_MODEL_ID, device=device)
     logger.info("Whisper model loaded successfully.")
 
 
@@ -127,43 +122,43 @@ def _get_translation_model(src: str, tgt: str):
     return tokenizer, model
 
 
+# Pydub format names for common extensions (ffmpeg handles decoding)
+AUDIO_FORMAT_MAP = {
+    "mp3": "mp3",
+    "ogg": "ogg",
+    "oga": "ogg",
+    "opus": "opus",
+    "wav": "wav",
+    "flac": "flac",
+    "m4a": "mp4",
+    "aac": "aac",
+    "wma": "wma",
+}
+
+
 def _convert_audio_to_wav_16k(audio_bytes: bytes, filename: str) -> torch.Tensor:
     """
-    Accept raw audio bytes (any format pydub supports), convert to 16 kHz
-    mono WAV, and return a 1-D float32 tensor.
+    Accept raw audio bytes (MP3, OGG, WAV, FLAC, M4A, etc.), convert to 16 kHz
+    mono, and return a 1-D float32 tensor.
+    Uses pydub (ffmpeg) — no torchaudio/TorchCodec dependency.
     """
-    # Determine format hint from extension
-    ext = os.path.splitext(filename)[1].lstrip(".").lower()
-    if ext in ("", "bin"):
-        ext = "mp3"  # sensible default
+    ext = os.path.splitext(filename)[1].lstrip(".").lower() if filename else ""
+    fmt = AUDIO_FORMAT_MAP.get(ext, "mp3" if ext in ("", "bin") else ext)
 
     try:
-        audio_segment = AudioSegment.from_file(io.BytesIO(audio_bytes), format=ext)
+        audio_segment = AudioSegment.from_file(io.BytesIO(audio_bytes), format=fmt)
     except Exception as exc:
         raise HTTPException(
             status_code=400,
-            detail=f"Could not decode audio file (format={ext}): {exc}",
+            detail=f"Could not decode audio file (format={fmt}): {exc}",
         ) from exc
 
     # Resample to 16 kHz mono
     audio_segment = audio_segment.set_frame_rate(WHISPER_SAMPLE_RATE).set_channels(1)
 
-    # Export to a temporary WAV so torchaudio can read it
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        tmp_path = tmp.name
-        audio_segment.export(tmp_path, format="wav")
-
-    try:
-        waveform, sr = torchaudio.load(tmp_path)
-    finally:
-        os.unlink(tmp_path)
-
-    # Extra safety: resample if torchaudio reports a different rate
-    if sr != WHISPER_SAMPLE_RATE:
-        resampler = torchaudio.transforms.Resample(orig_freq=sr, new_freq=WHISPER_SAMPLE_RATE)
-        waveform = resampler(waveform)
-
-    return waveform.squeeze(0)  # shape: (num_samples,)
+    # Get samples directly from pydub (avoids torchaudio.load / TorchCodec)
+    samples = np.array(audio_segment.get_array_of_samples(), dtype=np.float32) / 32768.0
+    return torch.from_numpy(samples)
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +217,7 @@ async def speech_to_text(
     """
     logger.info("STT request — file=%s, language=%s", file.filename, language)
 
-    if whisper_processor is None or whisper_model is None:
+    if whisper_model is None:
         raise HTTPException(status_code=503, detail="Whisper model not loaded.")
 
     audio_bytes = await file.read()
@@ -238,23 +233,12 @@ async def speech_to_text(
         raise HTTPException(status_code=500, detail=f"Audio conversion error: {exc}") from exc
 
     try:
-        input_features = whisper_processor(
-            waveform.numpy(),
-            sampling_rate=WHISPER_SAMPLE_RATE,
-            return_tensors="pt",
-        ).input_features.to(DEVICE)
-
-        generate_kwargs = {}
+        audio_np = waveform.numpy().astype(np.float32)
+        transcribe_kwargs: dict = {}
         if language:
-            generate_kwargs["language"] = language
-            generate_kwargs["task"] = "transcribe"
-
-        with torch.no_grad():
-            predicted_ids = whisper_model.generate(input_features, **generate_kwargs)
-
-        transcription = whisper_processor.batch_decode(
-            predicted_ids, skip_special_tokens=True
-        )[0].strip()
+            transcribe_kwargs["language"] = language
+        result = whisper_model.transcribe(audio_np, **transcribe_kwargs)
+        transcription = (result.get("text") or "").strip()
     except Exception as exc:
         logger.exception("Whisper inference failed")
         raise HTTPException(status_code=500, detail=f"Transcription error: {exc}") from exc
@@ -352,7 +336,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "main:app",
         host="0.0.0.0",
-        port=8000,
+        port=int(os.getenv("PORT", "8000")),
         reload=False,
         log_level="info",
     )
